@@ -10,7 +10,10 @@ def cosine_sim_matrix(A: np.ndarray, B: np.ndarray) -> np.ndarray:
     An toàn với vector không (chia cho max(||v||_2, 1e-12)).
     Ví dụ: A = [[1, 0]], B = [[1, 1], [0, 2]] -> [[0.707107, 0.0]].
     """
-    raise NotImplementedError("TODO CP3: cosine_sim_matrix")
+    A, B = np.asarray(A, dtype=float), np.asarray(B, dtype=float)
+    norm_a = A / np.maximum(np.linalg.norm(A, axis=1, keepdims=True), 1e-12)
+    norm_b = B / np.maximum(np.linalg.norm(B, axis=1, keepdims=True), 1e-12)
+    return norm_a @ norm_b.T
 
 
 def dedup_and_decontaminate(
@@ -32,7 +35,24 @@ def dedup_and_decontaminate(
     Trả về `(final_keep_mask, stats)` với `stats` gồm:
         `candidates_in`, `dropped_val_leak`, `dropped_duplicate`, `kept_final`.
     """
-    raise NotImplementedError("TODO CP3: dedup_and_decontaminate")
+    candidates = np.flatnonzero(np.asarray(candidate_mask, dtype=bool))
+    final_keep = np.zeros(len(embs), dtype=bool)
+    stats = {"candidates_in": int(len(candidates)), "dropped_val_leak": 0,
+             "dropped_duplicate": 0, "kept_final": 0}
+    if len(val_embs) and len(candidates):
+        leaked = np.max(cosine_sim_matrix(embs[candidates], val_embs), axis=1) >= leak_thresh
+        stats["dropped_val_leak"] = int(np.count_nonzero(leaked))
+        candidates = candidates[~leaked]
+    similarities = cosine_sim_matrix(embs[candidates], embs[candidates])
+    kept_positions = []
+    for position, index in enumerate(candidates):
+        if kept_positions and np.any(similarities[position, kept_positions] >= dup_thresh):
+            stats["dropped_duplicate"] += 1
+        else:
+            final_keep[index] = True
+            kept_positions.append(position)
+    stats["kept_final"] = int(np.count_nonzero(final_keep))
+    return final_keep, stats
 
 
 def effective_sample_size(weights: np.ndarray) -> float:
@@ -42,7 +62,12 @@ def effective_sample_size(weights: np.ndarray) -> float:
     tổng số lượt mẫu = 1180, nhưng sum(w^2) = 980 + 2000 = 2980 -> ESS = 1180^2 / 2980 ≈ 467.25.
     Trả về 0.0 nếu mảng rỗng hoặc tổng trọng số <= 0.
     """
-    raise NotImplementedError("TODO CP3: effective_sample_size")
+    weights = np.asarray(weights, dtype=float).ravel()
+    if not len(weights) or np.sum(weights) <= 0.0:
+        return 0.0
+    # ESS không đổi khi nhân mọi trọng số với cùng một hằng số.
+    scaled = weights / np.max(weights)
+    return float(np.sum(scaled) ** 2 / np.sum(scaled ** 2))
 
 
 def select_informative_budget(
@@ -66,4 +91,20 @@ def select_informative_budget(
            theo `u_i` GIẢM DẦN (hoà thì chỉ số `i` nhỏ hơn đứng trước).
         5. Trả về mảng bool `selected_mask` dài bằng `len(labels)`.
     """
-    raise NotImplementedError("TODO CP3: select_informative_budget")
+    labels = np.asarray(labels).ravel()
+    probs = np.asarray(v1_probs, dtype=float).ravel()
+    selected = np.zeros(len(labels), dtype=bool)
+    candidates = np.flatnonzero(keep_mask)
+    if budget_k <= 0:
+        return selected
+    if len(candidates) <= budget_k:
+        selected[candidates] = True
+        return selected
+    uncertainty = 1.0 - np.abs(2.0 * probs - 1.0)
+    ordered = candidates[np.lexsort((candidates, -uncertainty[candidates]))]
+    quota = int(np.floor(budget_k * min_class_ratio))
+    for label in (1, 0):
+        selected[ordered[labels[ordered] == label][:quota]] = True
+    remaining = ordered[~selected[ordered]]
+    selected[remaining[:budget_k - int(np.count_nonzero(selected))]] = True
+    return selected

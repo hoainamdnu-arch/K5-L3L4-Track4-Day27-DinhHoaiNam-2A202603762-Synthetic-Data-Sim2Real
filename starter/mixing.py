@@ -23,8 +23,8 @@ def expected_calibration_error(y_true: np.ndarray, y_prob: np.ndarray, n_bins: i
         lo, hi = edges[i], edges[i + 1]
         m = (p >= lo) & (p <= hi if i == n_bins - 1 else p < hi)
         if int(np.sum(m)) > 0:
-            errs.append(abs(float(np.mean(y[m])) - float(np.mean(p[m]))))
-    return float(np.mean(errs)) if errs else 0.0
+            errs.append(float(np.sum(m)) / n * abs(float(np.mean(y[m])) - float(np.mean(p[m]))))
+    return float(np.sum(errs))
 
 
 def make_same_budget_mix(
@@ -44,7 +44,19 @@ def make_same_budget_mix(
           ghép nối `[real_X, synth_X]` và `[real_y, synth_y]` với trọng số sao cho tổng trọng số thật bằng
           `(1 - alpha) * B` và tổng trọng số tổng hợp bằng `alpha * B` (phân đều trong mỗi nguồn).
     """
-    raise NotImplementedError("TODO CP5: make_same_budget_mix")
+    if not 0.0 <= alpha <= 0.95:
+        raise ValueError("alpha phải nằm trong [0.0, 0.95]")
+    real_X, real_y = np.asarray(real_X), np.asarray(real_y)
+    synth_X, synth_y = np.asarray(synth_X), np.asarray(synth_y)
+    budget = len(real_y)
+    if alpha <= 0.0 or not len(synth_y):
+        return real_X.copy(), real_y.copy(), np.ones(budget, dtype=float)
+    return (
+        np.vstack([real_X, synth_X]),
+        np.concatenate([real_y, synth_y]),
+        np.concatenate([np.full(budget, 1.0 - alpha),
+                        np.full(len(synth_y), alpha * budget / len(synth_y))]),
+    )
 
 
 def select_mix_ratio(sweep_rows: list[dict], max_day_drop: float = 0.02) -> dict:
@@ -66,7 +78,32 @@ def select_mix_ratio(sweep_rows: list[dict], max_day_drop: float = 0.02) -> dict
         `selected_night_rain_recall`, `selected_day_clear_f1`, `selected_day_clear_recall`,
         `eligible_alphas`, `rejected_alphas`.
     """
-    raise NotImplementedError("TODO CP5: select_mix_ratio")
+    if not sweep_rows:
+        raise ValueError("sweep_rows không được rỗng")
+    baseline = min(sweep_rows, key=lambda row: row["alpha"])
+    base_guard = baseline.get("day_clear_f1", baseline["day_clear_recall"])
+    min_guard = base_guard - max_day_drop
+    min_recall = baseline["day_clear_recall"] - max_day_drop
+    eligible, rejected = [], []
+    for row in sweep_rows:
+        guard = row.get("day_clear_f1", row["day_clear_recall"])
+        if guard + 1e-12 >= min_guard and row["day_clear_recall"] + 1e-12 >= min_recall:
+            eligible.append(row)
+        else:
+            rejected.append(row)
+    best_recall = max(row["night_rain_recall"] for row in eligible)
+    chosen = min((row for row in eligible if best_recall - row["night_rain_recall"] <= 1e-9),
+                 key=lambda row: row["alpha"])
+    return {
+        "selected_alpha": float(chosen["alpha"]),
+        "baseline_day_clear_f1": float(base_guard),
+        "min_allowed_day_clear_f1": float(min_guard),
+        "selected_night_rain_recall": float(chosen["night_rain_recall"]),
+        "selected_day_clear_f1": float(chosen.get("day_clear_f1", chosen["day_clear_recall"])),
+        "selected_day_clear_recall": float(chosen["day_clear_recall"]),
+        "eligible_alphas": [float(row["alpha"]) for row in eligible],
+        "rejected_alphas": [float(row["alpha"]) for row in rejected],
+    }
 
 
 def calibrate_decision_threshold(
@@ -84,7 +121,31 @@ def calibrate_decision_threshold(
 
     Trả về dict: `{"threshold": float, "night_rain_f1": float, "night_rain_recall": float, "day_clear_fpr": float}`.
     """
-    raise NotImplementedError("TODO CP5: calibrate_decision_threshold")
+    y = np.asarray(y_true).ravel()
+    p = np.asarray(y_prob, dtype=float).ravel()
+    slices = np.asarray(slice_ids).ravel()
+    day_neg = (slices == 0) & (y == 0)
+    night_pos, night_neg = (slices == 3) & (y == 1), (slices == 3) & (y == 0)
+    rows = []
+    for threshold in np.round(np.linspace(0.15, 0.85, 15), 2):
+        pred = p >= threshold
+        tp = int(np.count_nonzero(pred & night_pos))
+        fp = int(np.count_nonzero(pred & night_neg))
+        fn = int(np.count_nonzero(~pred & night_pos))
+        rows.append({
+            "threshold": float(threshold),
+            "night_rain_f1": 2.0 * tp / (2 * tp + fp + fn) if 2 * tp + fp + fn else 0.0,
+            "night_rain_recall": tp / (tp + fn) if tp + fn else 0.0,
+            "day_clear_fpr": float(np.count_nonzero(pred & day_neg) / np.count_nonzero(day_neg))
+            if np.any(day_neg) else 0.0,
+        })
+    feasible = [row for row in rows if row["day_clear_fpr"] <= max_day_fpr]
+    if not feasible:
+        min_fpr = min(row["day_clear_fpr"] for row in rows)
+        feasible = [row for row in rows if row["day_clear_fpr"] == min_fpr]
+    best_f1 = max(row["night_rain_f1"] for row in feasible)
+    tied = [row for row in feasible if best_f1 - row["night_rain_f1"] <= 1e-9]
+    return min(tied, key=lambda row: (round(abs(row["threshold"] - 0.5), 12), row["threshold"]))
 
 
 def build_v2_recipe(
@@ -118,4 +179,94 @@ def build_v2_recipe(
         - Bảo vệ `day_clear` F1 không tụt quá ngưỡng,
         - Giữ sai số hiệu chuẩn `ECE` thấp (không đoán quá tự tin sai lệch).
     """
-    raise NotImplementedError("TODO CP5: build_v2_recipe")
+    from lib.model import DetectorHead, train_detector_head
+    from starter import audit, curation, label_trust, sim_adapt
+
+    # Chỉ dùng nhãn real_val để chọn cấu hình; không nhập dữ liệu test ẩn.
+    X_tr = np.asarray(real_train_X, dtype=float)
+    y_tr = np.asarray(real_train_y).ravel()
+    X_va = np.asarray(real_val_X, dtype=float)
+    y_va = np.asarray(real_val_y).ravel()
+    slices = np.asarray(real_val_slices).ravel()
+    baseline = train_detector_head(X_tr, y_tr)
+    if not len(y_va):
+        return {"w": baseline.w.copy(), "b": baseline.b, "threshold": 0.5}
+
+    base_metrics = audit.slice_metrics(y_va, baseline.predict_proba(X_va), slices)
+    base_day = base_metrics["per_slice"]["day_clear"]
+    day_neg = (slices == 0) & (y_va == 0)
+    base_fpr = float(np.mean(baseline.predict_proba(X_va[day_neg]) >= 0.5)) if np.any(day_neg) else 0.0
+    max_fpr = max(0.05, base_fpr)
+
+    trusted, _ = label_trust.filter_label_trust(gen_pack)
+    kept, _ = curation.dedup_and_decontaminate(gen_pack["emb"], trusted, X_va)
+    gen_X, gen_y = gen_pack["emb"][kept], gen_pack["label"][kept]
+    sim_X, sim_y, _ = sim_adapt.sanitize_sim_pool(sim_embs, sim_labels)
+    sources = []
+    if len(gen_y):
+        sources.append((gen_X, gen_y))
+    if len(sim_y) and len(real_unlabeled_nr):
+        gap = sim_adapt.estimate_real_gap(sim_X, real_unlabeled_nr)
+        # Ba lần DR tất định giảm phụ thuộc vào một mặt nạ dropout ngẫu nhiên.
+        sim_X = np.vstack([sim_adapt.apply_targeted_dr(sim_X, gap, seed=seed)
+                           for seed in (12, 42, 73)])
+        sim_y = np.tile(sim_y, 3)
+        sources.append((sim_X, sim_y))
+
+    best = {"w": baseline.w.copy(), "b": baseline.b, "threshold": 0.5}
+    best_quality = -np.inf
+    best_alpha = np.inf
+
+    def consider(head, alpha):
+        nonlocal best, best_quality, best_alpha
+        # Platt scaling đơn điệu: fit hai tham số trên logits của validation.
+        # Thử cả xác suất gốc để tránh ép một hiệu chuẩn không có ích.
+        variants = [head]
+        if len(np.unique(y_va)) == 2:
+            logits = X_va @ head.w + head.b
+            calibrator = train_detector_head(logits[:, None], y_va, l2_reg=3.5)
+            slope = float(calibrator.w[0])
+            if 0.25 <= slope <= 4.0:
+                variants.append(DetectorHead(head.w * slope, head.b * slope + calibrator.b))
+        for variant in variants:
+            probs = variant.predict_proba(X_va)
+            ece = expected_calibration_error(y_va, probs)
+            for threshold in np.round(np.linspace(0.15, 0.85, 15), 2):
+                metrics = audit.slice_metrics(y_va, probs, slices, float(threshold))
+                day = metrics["per_slice"]["day_clear"]
+                fpr = float(np.mean(probs[day_neg] >= threshold)) if np.any(day_neg) else 0.0
+                if (day["f1"] + 1e-12 < base_day["f1"] - 0.025
+                        or day["recall"] + 1e-12 < base_day["recall"] - 0.025
+                        or fpr > max_fpr + 1e-12):
+                    continue
+                # F1 của ca hiếm là mục tiêu, ECE là hình phạt mềm.
+                quality = metrics["per_slice"]["night_rain"]["f1"] - 0.5 * ece
+                if (quality > best_quality + 1e-9
+                        or (abs(quality - best_quality) <= 1e-9 and alpha < best_alpha)):
+                    best_quality, best_alpha = quality, alpha
+                    best = {"w": variant.w.copy(), "b": float(variant.b),
+                            "threshold": float(threshold)}
+
+    consider(baseline, 0.0)
+    if sources:
+        # Cân bằng tổng trọng số giữa các nguồn và hai lớp trong mỗi nguồn.
+        # Không nhân số lần cập nhật khi tăng lượng dữ liệu tổng hợp.
+        pools = [sources]
+        if len(sources) > 1:
+            pools.extend([[source] for source in sources])
+        for pool in pools:
+            synth_X = np.vstack([X for X, _ in pool])
+            synth_y = np.concatenate([y for _, y in pool])
+            source_weights = []
+            for _, labels in pool:
+                classes, counts = np.unique(labels, return_counts=True)
+                weights = np.zeros(len(labels), dtype=float)
+                for label, count in zip(classes, counts):
+                    weights[labels == label] = 1.0 / (len(pool) * len(classes) * count)
+                source_weights.append(weights)
+            synth_weights = np.concatenate(source_weights)
+            for alpha in (0.10, 0.20, 0.30, 0.45, 0.60):
+                X_mix, y_mix, weights = make_same_budget_mix(X_tr, y_tr, synth_X, synth_y, alpha)
+                weights[len(y_tr):] = synth_weights * (alpha * len(y_tr))
+                consider(train_detector_head(X_mix, y_mix, weights), alpha)
+    return best
